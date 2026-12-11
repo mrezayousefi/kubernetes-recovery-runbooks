@@ -705,3 +705,65 @@ This incident demonstrated how a seemingly simple node IP change can affect mult
 A successful recovery requires understanding the relationship between kubeadm, etcd, certificates, static Pods, kubeconfigs, kube-proxy, and the CNI plugin.
 
 **The key principle: recover the existing cluster and preserve its state before considering destructive operations.**
+
+
+## 20. Root-cause analysis
+
+### Trigger
+
+The node's host IP changed from `192.168.1.88` to `192.168.1.89` after an address conflict on the local network.
+
+### Contributing conditions observed
+
+The IP change left several independent Kubernetes references requiring reconciliation:
+
+- etcd listener/peer configuration and the existing member's peer URL.
+- API Server advertise address and certificate SANs.
+- kubeconfig API endpoints.
+- Controller Manager and Scheduler processes that continued using stale mounted configuration.
+- kube-proxy Service routing, which affected access to the Kubernetes Service ClusterIP.
+- Calico CNI initialization, which could not request its token while the Service IP was unreachable.
+
+### Failure chain
+
+The observed Calico token-request timeout to `10.96.0.1:443` was downstream of the Service networking failure. Once kube-proxy recovered and the Service ClusterIP became reachable, Calico initialization recovered without changing the existing IP pools.
+
+This is an evidence-based incident analysis, not a claim that one isolated component caused every symptom. The incident demonstrated a dependency chain across host networking, control-plane configuration, Service routing, and CNI initialization.
+
+### Resolution strategy
+
+The existing cluster was retained. The recovery updated the required address references, regenerated and verified relevant leaf certificates, preserved the etcd data/member, refreshed components that retained stale configuration, and validated each network/control-plane layer before proceeding.
+
+## 21. Recovery decision points
+
+| Observation | What to inspect next | Avoid |
+|---|---|---|
+| API endpoint unavailable | Host route, API listener, API certificate SAN, manifest advertise address, kubeconfig endpoint | Resetting the cluster |
+| etcd unhealthy | etcd logs, listener URLs, peer URLs, member list, certificate validity, data-dir mount | Deleting `/var/lib/etcd` or creating a new member blindly |
+| API works directly but Service IP fails | `kubernetes` Service endpoints, kube-proxy Pods/logs/rules, host firewall | Flushing all iptables/nftables rules |
+| Calico CNI token request times out at Service IP | First verify Service ClusterIP reachability and kube-proxy | Disabling/deleting Calico IP pools without evidence |
+| Config file is correct but process behaves as before | Process arguments, mounted files, Pod/container recreation status | Assuming every process reloads files automatically |
+| `POD_IP` looks stale for a hostNetwork static Pod | `hostNetwork`, HostIP, sandbox details, actual listening sockets, health checks | Restarting healthy etcd/API solely to change a displayed field |
+
+## 22. Operational improvements after recovery
+
+The following are preventive recommendations, not changes performed during this incident:
+
+1. Reserve the control-plane node IP through DHCP reservation or static network configuration and document the dependency.
+2. Keep a copy of the original kubeadm configuration and the exact Kubernetes/container-runtime/CNI versions.
+3. Automate periodic etcd snapshots, verify snapshot integrity, and test restoration in a non-production environment.
+4. Monitor etcd endpoint health, API Server readiness, Node readiness, kube-proxy, and CNI health.
+5. Keep a documented inventory of API endpoints, certificate SANs, etcd peer URLs, Service CIDR, Pod CIDR, and node addresses.
+6. Test recovery procedures against the same Kubernetes and etcd minor versions in a lab before production use.
+7. Maintain console access and a rollback plan for network changes.
+
+## 23. Publication and security review
+
+This repository is intended as a sanitized technical case study. Before making it public or sharing updates, review all files and command output for:
+
+- kubeconfig contents, bearer tokens, passwords, private keys, and certificate/key material.
+- etcd snapshots or database files.
+- Internal DNS names, public IPs, customer names, project names, and infrastructure topology that should not be disclosed.
+- Logs containing request payloads, usernames, email addresses, or other personal/customer data.
+
+The RFC1918 addresses in this report are private network addresses, but they still reveal lab topology. Replace them with placeholders if that detail is not intended to be public.
